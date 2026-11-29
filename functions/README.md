@@ -66,9 +66,41 @@ smartsagrero328@gmail.com) y llamar al endpoint de la función con
 `Authorization: Bearer <ID token>` y el cuerpo
 `{"data": {"title": "...", "body": "..."}}`.
 
+
+## Cobro con tarjeta: createPayment
+
+`createPayment` (callable) cobra una tarjeta con Mercado Pago (API de pagos):
+
+- Entrada: `{cardToken, amount (entero MXN, 1-50000), description, payerEmail, folio}`.
+- El `cardToken` lo genera el SDK de Mercado Pago en el navegador del cliente
+  (`MercadoPago.createCardToken`); el número, vencimiento y CVV jamás llegan a
+  esta función ni se registran en logs. La función solo devuelve
+  `{status: "approved"|"pending"|"rejected", paymentId, detail?}`.
+- El Access Token de producción se lee del secreto `MP_ACCESS_TOKEN` (nunca va
+  en el código ni en el repo). Configurarlo en Cloud Shell antes del primer
+  deploy (el valor es el token de producción de la conexión custom.mercadopago):
+
+```text
+firebase functions:secrets:set MP_ACCESS_TOKEN --project smartleads-d9386
+```
+
+- La Public Key (clave pública, segura para el frontend) va en la app como
+  `MP_PUBLIC_KEY` en `public/index.html`. Se copia del panel de Developers de
+  Mercado Pago (Tus integraciones -> Public Key). Mientras siga el texto
+  `PON_AQUI_TU_PUBLIC_KEY`, el checkout muestra un aviso honesto y no cobra.
+- Requiere sesión de Firebase Auth (cualquier usuario autenticado). Las
+  cuentas de clientes hoy se crean solo en el teléfono (locales): cablear la
+  creación de cuenta a Firebase Auth es el paso que falta para que la app pueda
+  llamar a `createPayment` en vivo. Hasta entonces se prueba desde terminal con
+  un ID token, igual que `sendPromo` (ver "Llamarla" arriba).
+- El folio del pedido se usa como `X-Idempotency-Key`: reintentar el mismo
+  folio no cobra dos veces.
+- El despliegue es el mismo que `sendPromo` (Blaze con la tarjeta del dueño,
+  cuenta smartsagrero328). Sin Blaze no se puede desplegar ninguna función.
+
 ## Archivos
 
-- `index.js`: la función `sendPromo`.
+- `index.js`: las funciones `sendPromo` y `createPayment`.
 - `package.json`: dependencias (`firebase-admin`, `firebase-functions`) y el
   script `deploy` (siempre con `--project smartleads-d9386` y
   `--account smartsagrero328@gmail.com`).
