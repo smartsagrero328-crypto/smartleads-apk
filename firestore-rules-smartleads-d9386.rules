@@ -1,0 +1,47 @@
+/* Reglas de Firestore — proyecto SmartLeads (smartleads-d9386), cuenta smartsagrero328.
+   PERTENECE A smartleads-d9386. NO se despliega con el CLI desde la carpeta
+   smartleads-firebase: ese CLI está con la cuenta urbanleads11 y su proyecto por
+   defecto es urban-leads-a0673; desplegar desde ahí pondría estas reglas en el
+   proyecto equivocado.
+   Aplicar de una de estas dos formas:
+   1) Consola de Firebase (smartleads-d9386) > Firestore Database > Reglas: pegar
+      el contenido y publicar. Es la forma segura.
+   2) CLI con la sesión de smartsagrero328:
+      firebase deploy --only firestore:rules --project smartleads-d9386
+   Qué se abre:
+   - products: lectura pública (el catálogo lo ve todo el mundo); escritura solo
+     para usuarios autenticados de Firebase Auth (el dueño desde su panel, con
+     sesión anónima si está habilitada, y los clientes con su cuenta).
+   - orders: solo crear para usuarios autenticados; nadie lee desde la app
+     (el dueño los ve en la consola de Firebase).
+   - customers/{uid}: solo su propio dueño puede leer y escribir su documento.
+   - fcmTokens: como antes, solo crear (un documento por token, sin datos personales).
+   Todo lo demás sigue denegado.
+   PENDIENTE (fase Firebase completa): que SOLO el dueño escriba products. Hoy
+   cualquier usuario autenticado puede escribir; el candado real llega con una
+   función de servidor o con permisos por rol (custom claims). */
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /products/{productId} {
+      allow read: if true;
+      allow create, update, delete: if request.auth != null;
+    }
+    match /orders/{orderId} {
+      allow create: if request.auth != null;
+      allow read, update, delete: if false;
+    }
+    match /customers/{uid} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+    }
+    match /fcmTokens/{token} {
+      allow create: if request.resource.data.token == token
+        && request.resource.data.platform == 'web'
+        && request.resource.data.keys().hasOnly(['token', 'createdAt', 'platform']);
+      allow read, update, delete: if false;
+    }
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

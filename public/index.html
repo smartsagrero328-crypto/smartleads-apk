@@ -20,6 +20,11 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-functions-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<!-- OneSignal Web Push (plan gratis, sin tarjeta): el sistema de avisos que salen
+     como banner por encima de otras apps. SDK v16 (User Model). Si el CDN no carga,
+     la app sigue funcionando igual: el código de avisos comprueba que OneSignal exista. -->
+<script src="https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js" defer></script>
 <script src="https://sdk.mercadopago.com/js/v2"></script>
 <style>
 :root{
@@ -3282,6 +3287,7 @@ button:active{opacity:.88}
 </div>
 
 <script>
+var seedProductIds={};
 var products=[
  {id:1,name:"Mini masajeador eléctrico EMS · 8 modos, 19 niveles",price:100,cost:25,old:590,cat:"Salud",stock:24,emoji:"💆",bg:"#DDE6F2",rating:5,sold:312,desc:"Para cuello, espalda, hombros, brazos y piernas. Incluye 4 parches de repuesto.",envio:true,refPct:10,excl:true},
  {id:2,name:"Crema facial hidratante de día · 50 ml",price:189,cost:60,old:260,cat:"Belleza",stock:15,emoji:"🧴",bg:"#E3EAF4",rating:5,sold:148,desc:"Hidratación diaria, textura ligera, para todo tipo de piel.",envio:false,refPct:15},
@@ -3292,6 +3298,10 @@ var products=[
  {id:7,name:"Lámpara LED recargable con sensor de movimiento",price:219,cost:95,old:320,cat:"Hogar",stock:4,emoji:"💡",bg:"#EAF0F8",rating:4,sold:51,desc:"Se prende sola al pasar. Sin cables, carga por USB.",envio:true},
  {id:8,name:"Kit de brochas de maquillaje · 12 piezas",price:139,cost:50,old:230,cat:"Belleza",stock:18,emoji:"🖌️",bg:"#E3EAF4",rating:5,sold:173,desc:"Cerdas suaves, estuche incluido. Para uso diario o profesional.",envio:false}
 ];
+/* Las ids 1-8 son los productos de ejemplo: se marcan aquí (antes de que los combos
+   901-903 se agreguen al catálogo) para que la carga desde la nube sepa cuáles son
+   ejemplo y cuáles agregó el dueño en esta sesión. */
+try{markSeedProducts();}catch(e){}
 /* FICHA TIPO MERCADO LIBRE: galería, descripción completa, preguntas y opiniones por producto */
 function seedProductMedia(p){
  if(p.gallery)return;
@@ -3537,6 +3547,7 @@ function toggleExclusive(id,on){
  var p=products.find(function(x){return x.id===id});if(!p)return;
  p.excl=!!on;
  renderProducts();
+ saveProductToCloud(p);
  if(typeof renderOwnerExclList==="function")renderOwnerExclList();
  toast(on?("⭐ «"+p.name+"» ahora es Exclusivo SmartLeads: ya aparece en la entrada de exclusivos del catálogo"):("«"+p.name+"» ya no es exclusivo: sigue en el catálogo normal, sin la entrada destacada"));
 }
@@ -4342,13 +4353,19 @@ function syncCheckoutAccount(){
   else{who.textContent="Tu nombre y tu WhatsApp son los de arriba, en este mismo pedido: no te los pedimos dos veces. Solo te faltan tu correo y una contraseña, y al confirmar tu compra tu cuenta queda creada."}
  }
 }
-function createAccountAtCheckout(email,pass,name,phone){
+async function createAccountAtCheckout(email,pass,name,phone){
  if(!acctExists()&&(typeof walletStats!=="undefined"))walletStats.acctOn++;
  var acctName=(name&&name!=="Cliente SmartLeads")?name:((typeof phase1!=="undefined"&&phase1&&phase1.name)?phase1.name:(name||""));
  var acctPhone=phone||((typeof phase1!=="undefined"&&phase1&&phase1.phone)?phase1.phone:"");
- customerAccount={email:email,pass:pass,name:acctName,phone:acctPhone,created:new Date(),vendorCode:(typeof activeVendorCode!=="undefined"?activeVendorCode:"")||""};
+ var rcRec=ensureRefCode(acctName||email.split("@")[0],"cliente");
+ customerAccount={email:email,pass:pass,name:acctName,phone:acctPhone,created:new Date(),vendorCode:(typeof activeVendorCode!=="undefined"?activeVendorCode:"")||"",refCode:rcRec.code};
  accountCreated=true;accountLoggedIn=true;
- var rcRec=ensureRefCode(acctName||email.split("@")[0],"cliente");customerAccount.refCode=rcRec.code;myRefCode=rcRec.code;
+ myRefCode=rcRec.code;
+ /* La cuenta también se crea en Firebase Auth (si hay conexión): así queda guardada
+    y el cliente entra desde cualquier teléfono. Si falla, sigue la cuenta local. */
+ var cloud=null;
+ try{cloud=await createCloudAccount(email,pass,acctName,acctPhone,rcRec.code);}catch(e){cloud=null;}
+ if(cloud&&cloud.uid){customerAccount.firebaseUid=cloud.uid;customerAccount.cloud=true;}
  var lead=phone?leadByPhone(phone):null;
  if(lead){lead.email=email;lead.account=true;if(name&&name!=="Cliente SmartLeads")lead.name=name;lead.interest="🔐 Cuenta creada al comprar"}
  else{leads.unshift({name:name,phone:phone,address:"",colonia:"",cp:"",birth:"",interest:"🔐 Cuenta creada al comprar",registered:new Date(),wallet:(typeof walletSaved!=="undefined"?walletSaved:false),alerts:(typeof alertsOn!=="undefined"?alertsOn:false),email:email,account:true,vendorCode:customerAccount.vendorCode})}
@@ -4357,6 +4374,142 @@ function createAccountAtCheckout(email,pass,name,phone){
  if(typeof renderLoginState==="function")renderLoginState();
 }
 ["coName","coPhone"].forEach(function(id){var el=$(id);if(el)el.addEventListener("input",function(){syncCheckoutAccount()})});
+
+/* ===== GUARDADO EN LA NUBE (Firestore, proyecto smartleads-d9386) =====
+   Nivel 2: el catálogo, los pedidos y las cuentas de clientes viven en Firestore.
+   - Catálogo: la colección `products` manda. Si está vacía o no hay conexión, se
+     usan los productos de ejemplo de siempre (respaldo, no se deja el catálogo vacío).
+     La primera vez que el dueño guarda un producto en la nube, se sube también el
+     catálogo que ya ve (migración de una sola vez) para que nada desaparezca.
+   - Los productos nuevos del dueño NO son exclusivos por defecto (excl=false);
+     el interruptor de exclusivo sigue mandando.
+   - Las fotos subidas desde el teléfono (blob:) NO se pueden guardar en Firestore:
+     solo se guardan los enlaces pegados; las fotos del teléfono siguen viviendo
+     solo en la sesión hasta que haya un almacén de archivos.
+   - Escritura en la nube exige sesión de Firebase Auth. Los clientes la tienen
+     con su cuenta (Nivel 2 de cuentas). El dueño, desde su panel, entra con sesión
+     anónima si está habilitada en la consola; si no, el producto se guarda solo en
+     este teléfono y se avisa una sola vez por sesión. El candado real "solo el
+     dueño escribe" (sin que cualquier autenticado pueda) llega con la fase Firebase
+     completa (función de servidor / permisos por rol). */
+var cloudProductsLoaded=false, cloudProductsEmpty=true, cloudAuthFailed=false, cloudWarned=false;
+function markSeedProducts(){try{products.forEach(function(p){seedProductIds[p.id]=true;});}catch(e){}}
+function getDb(){try{if(typeof firebase!=="undefined"&&firebase.firestore&&firebase.apps&&firebase.apps.length)return firebase.firestore();}catch(e){}return null}
+function cloudImagesOf(p){var out=[];try{(p.gallery||[]).forEach(function(g){if(g&&g.type==="image"&&g.url&&g.url.indexOf("blob:")!==0)out.push(g.url);});}catch(e){}return out}
+function productToDoc(p){return{pid:p.id,name:p.name,price:p.price,cost:p.cost||0,old:p.old||0,cat:p.cat,stock:p.stock,emoji:p.emoji||"📦",desc:p.desc||"",fullDesc:p.fullDesc||"",envio:!!p.envio,refPct:p.refPct||0,excl:!!p.excl,sold:p.sold||0,rating:p.rating||5,images:cloudImagesOf(p),updatedAt:(getDb()?firebase.firestore.FieldValue.serverTimestamp():new Date())};}
+function productFromDoc(doc){var d=doc.data()||{};var p={id:(typeof d.pid==="number"?d.pid:Date.now()),name:d.name||"Producto",price:d.price||0,cost:d.cost||0,old:d.old||0,cat:d.cat||"Otro",stock:d.stock||0,emoji:d.emoji||"📦",desc:d.desc||"",envio:!!d.envio,refPct:d.refPct||0,excl:!!d.excl,sold:d.sold||0,rating:d.rating||5};seedProductMedia(p);if(d.images&&d.images.length){p.gallery=d.images.map(function(u,i){return{type:"image",url:u,bg:"#DDE4EE",label:"Foto "+(i+1)}})}if(d.fullDesc)p.fullDesc=d.fullDesc;return p}
+async function loadCloudProducts(){
+  var db=getDb();if(!db)return;
+  try{
+    var snap=await db.collection("products").get();
+    if(snap.empty){cloudProductsEmpty=true;return;}
+    cloudProductsEmpty=false;
+    var list=[];snap.forEach(function(doc){try{list.push(productFromDoc(doc));}catch(e){}});
+    if(list.length){
+      var cloudIds={};list.forEach(function(p){cloudIds[p.id]=true;});
+      var merged=list.slice();
+      products.forEach(function(p){if(!cloudIds[p.id]&&!seedProductIds[p.id])merged.push(p);});
+      products=merged;cloudProductsLoaded=true;
+      if(typeof renderProducts==="function")renderProducts();
+      if(typeof renderVendorTable==="function")renderVendorTable();
+    }
+  }catch(e){/* sin conexión: se queda el catálogo de ejemplo */}
+}
+async function ensureCloudAuth(){
+  try{
+    if(typeof firebase==="undefined"||!firebase.auth)return null;
+    var au=firebase.auth();
+    if(au.currentUser)return au.currentUser;
+    if(cloudAuthFailed)return null;
+    try{var cred=await au.signInAnonymously();return cred.user||null;}
+    catch(e){cloudAuthFailed=true;return null;}
+  }catch(e){return null}
+}
+function cloudWarnOnce(msg){if(cloudWarned)return;cloudWarned=true;toast(msg)}
+async function seedCloudProducts(){
+  var db=getDb();if(!db)return;
+  var batch=db.batch();
+  products.forEach(function(p){try{batch.set(db.collection("products").doc(String(p.id)),productToDoc(p));}catch(e){}});
+  await batch.commit();
+}
+async function saveProductToCloud(p){
+  var db=getDb();if(!db)return false;
+  try{
+    var user=await ensureCloudAuth();
+    if(!user){cloudWarnOnce("☁️ Se guardó solo en este teléfono: para guardarlo en la nube, vincula tu cuenta en el panel.");return false;}
+    if(cloudProductsEmpty){try{await seedCloudProducts();}catch(e){}}
+    await db.collection("products").doc(String(p.id)).set(productToDoc(p));
+    cloudProductsEmpty=false;return true;
+  }catch(e){cloudWarnOnce("☁️ No se pudo guardar en la nube, quedó solo en este teléfono. Revisa tu internet.");return false;}
+}
+async function deleteProductFromCloud(id){
+  var db=getDb();if(!db)return;
+  try{var user=await ensureCloudAuth();if(!user)return;await db.collection("products").doc(String(id)).delete();}
+  catch(e){}
+}
+async function saveOrderToCloud(o){
+  var db=getDb();if(!db)return;
+  try{
+    var uid=null;try{if(firebase.auth&&firebase.auth().currentUser)uid=firebase.auth().currentUser.uid;}catch(e){}
+    if(!uid)return;
+    await db.collection("orders").add({folio:o.folio,total:o.total,subtotal:o.subtotal,discount:o.discount||0,pay:o.pay,cardPaid:!!o.cardPaid,mpPaymentId:o.mpPaymentId||"",delivery:o.delivery,deliveryFee:o.deliveryFee||0,items:(o.items||[]).map(function(i){return{id:i.id,name:i.name,qty:i.qty,price:i.price}}),name:o.name||"",phone:o.phone||"",email:(o.accountEmail||""),uid:uid,createdAt:firebase.firestore.FieldValue.serverTimestamp()});
+  }catch(e){}
+}
+/* ===== CUENTAS DE CLIENTES EN FIREBASE AUTH =====
+   Al crear la cuenta (checkout o Fase 2) se intenta crearla también en Firebase
+   Auth (email/password, ya activado en el proyecto) y guardar nombre/teléfono/
+   código de referido en customers/{uid}. Si Auth falla (sin internet, correo ya
+   usado con otra contraseña, etc.), la compra sigue funcionando con la cuenta
+   local de siempre, sin romperse. La contraseña del cliente NUNCA se escribe en
+   localStorage ni en Firestore: solo la guarda Firebase Auth. */
+async function createCloudAccount(email,pass,name,phone,refCode){
+  try{
+    if(typeof firebase==="undefined"||!firebase.auth)return null;
+    var au=firebase.auth();
+    var cred;
+    try{cred=await au.createUserWithEmailAndPassword(email,pass);}
+    catch(e){
+      if(e&&e.code==="auth/email-already-in-use"){
+        try{cred=await au.signInWithEmailAndPassword(email,pass);}catch(e2){return null;}
+      }else{return null;}
+    }
+    var user=cred.user;if(!user)return null;
+    try{
+      await firebase.firestore().collection("customers").doc(user.uid).set({email:email,name:name||"",phone:phone||"",refCode:refCode||"",createdAt:firebase.firestore.FieldValue.serverTimestamp()});
+    }catch(e){}
+    return {uid:user.uid};
+  }catch(e){return null;}
+}
+async function restoreAccountFromAuth(user){
+  var email=user.email||"";
+  var data=null;
+  try{var doc=await firebase.firestore().collection("customers").doc(user.uid).get();if(doc.exists)data=doc.data()||null;}catch(e){}
+  customerAccount={email:email,name:(data&&data.name)||"",phone:(data&&data.phone)||"",created:new Date(),vendorCode:"",refCode:(data&&data.refCode)||"",firebaseUid:user.uid,cloud:true};
+  accountCreated=true;accountLoggedIn=true;
+  if(customerAccount.refCode){myRefCode=customerAccount.refCode;}
+  if(typeof renderLoginState==="function")renderLoginState();
+}
+function initCloudPersistence(){
+  try{refreshBioSaveBtn();}catch(e){}
+  waitForFirebase(0);
+}
+function waitForFirebase(tries){
+  /* Firebase se inicializa en un script posterior al principal: se espera a que
+     la app exista antes de registrar Auth y cargar el catálogo de la nube. */
+  if(getDb()){
+    try{
+      if(typeof firebase!=="undefined"&&firebase.auth){
+        try{firebase.auth().setPersistence(firebase.auth.Auth.Persistence.LOCAL);}catch(e){}
+        firebase.auth().onAuthStateChanged(function(user){
+          if(user&&!acctExists()){restoreAccountFromAuth(user).catch(function(){});}
+        });
+      }
+    }catch(e){}
+    loadCloudProducts();
+    return;
+  }
+  if((tries||0)<50){setTimeout(function(){waitForFirebase((tries||0)+1);},200);}
+}
 
 /* TICKET LARGO — tipo compra de tienda, para impresora portátil 58/80 mm */
 var lastOrder=null;
@@ -4453,7 +4606,7 @@ $("checkoutBtn").onclick=async function(){
   if(coP1.length<6){if(coErr)coErr.textContent="Tu contraseña necesita mínimo 6 caracteres.";toast("🔐 Tu contraseña necesita mínimo 6 caracteres");if($("coPass"))$("coPass").focus();return}
   if(coP1!==coP2){if(coErr)coErr.textContent="Las dos contraseñas no coinciden. Escríbela igual en los dos campos.";toast("🔐 Las dos contraseñas no coinciden");if($("coPass2"))$("coPass2").focus();return}
   if(coErr)coErr.textContent="";
-  createAccountAtCheckout(coEm,coP1,name,phone);
+  await createAccountAtCheckout(coEm,coP1,name,phone);
   acctJustCreated=true; acctEmail=coEm;
  }
  var refCode=($("coRef")?$("coRef").value.trim():"");
@@ -4479,7 +4632,7 @@ $("checkoutBtn").onclick=async function(){
  var pointsEarned=Math.floor(Math.max(0,c.t-disc)/100);
  rewardPoints+=pointsEarned; pointsGivenTotal+=pointsEarned;
  var order={folio:f,name:name,phone:phone,pay:payMethod,delivery:deliveryMethod,deliveryFee:fee,deliveryKm:(deliveryMethod==="Domicilio"?deliveryKm:0),deliveryAddress:(deliveryMethod==="Domicilio"&&$("coAddress")?$("coAddress").value.trim():""),total:c.t-disc+fee,subtotal:c.t,discount:disc,discountPct:(dinfo.pct||0),ref:refCode.toUpperCase(),couponUsed:couponUsedCode,codeUsed:codeUsedCode,pointsEarned:pointsEarned,items:items,date:now,vendorCode:(typeof activeVendorCode!=="undefined"?activeVendorCode:"")||"",teamCode:(typeof activeTeamCode!=="undefined"?activeTeamCode:"")||"",cardFolio:(typeof cardFolioForItems==="function")?cardFolioForItems(items):"",notes:($("coNotes")?$("coNotes").value.trim():""),accountJustCreated:acctJustCreated,accountEmail:acctJustCreated?acctEmail:((typeof customerAccount!=="undefined"&&customerAccount&&acctJustCreated)?customerAccount.email:""),refCodeNew:(acctJustCreated&&typeof customerAccount!=="undefined"&&customerAccount&&customerAccount.refCode)?customerAccount.refCode:"",cardPaid:cardPaid,mpPaymentId:mpPaymentId};
- orders.unshift(order); lastOrder=order;
+ orders.unshift(order); lastOrder=order; saveOrderToCloud(order);
  firstOrderJustPlaced=(orders.length===1);
  if(typeof recordReferralEarnings==="function")recordReferralEarnings(order,refCode);
  if(order.cardFolio&&typeof markCardFolioBought==="function")markCardFolioBought(order);
@@ -4556,6 +4709,56 @@ function reprintOrder(idx){var o=orders[idx];if(o)printTicket(o)}
 /* ACCESO PRIVADO CON CONTRASEÑA — el cliente solo ve la app; el panel solo abre con la contraseña del dueño.
    Formato obligatorio: 5 caracteres = 3 números + 1 letra + 1 signo, en cualquier orden.
    La contraseña vive solo en memoria de esta sesión y nunca se escribe ni se muestra en la app ni en el panel. */
+/* GUARDADO REAL (persistencia) — Nivel 1: localStorage del teléfono. La contraseña
+   del panel y la clave de recuperación NUNCA se guardan en texto: solo su hash
+   SHA-256 con sal. Al reinstalar la app todo se borra (así es localStorage) y
+   vuelve a pedir crear contraseña. La huella (passkey) vive en el teléfono; aquí
+   solo se guarda su id para ofrecerla al entrar. */
+function slGet(k){try{return localStorage.getItem(k);}catch(e){return null}}
+function slSet(k,v){try{localStorage.setItem(k,v);return true;}catch(e){return false}}
+function slDel(k){try{localStorage.removeItem(k);}catch(e){}}
+function hexBuf(buf){var b=new Uint8Array(buf),out="";for(var i=0;i<b.length;i++){var h=b[i].toString(16);out+=h.length<2?"0"+h:h}return out}
+function randHex(n){var b=new Uint8Array(n);if(window.crypto&&crypto.getRandomValues){crypto.getRandomValues(b)}else{for(var i=0;i<n;i++)b[i]=Math.floor(Math.random()*256)}return hexBuf(b)}
+async function sha256Hex(str){
+  try{
+    if(window.crypto&&crypto.subtle&&crypto.subtle.digest){
+      var dig=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(str));
+      return hexBuf(dig);
+    }
+  }catch(e){}
+  return null;
+}
+async function saveOwnerPass(pw){
+  var salt=randHex(16);
+  var h=await sha256Hex(salt+"|"+pw);
+  if(!h)return false;
+  slSet("sl_owner_salt",salt);slSet("sl_owner_hash",h);
+  return true;
+}
+async function checkOwnerPass(pw){
+  var salt=slGet("sl_owner_salt"),h=slGet("sl_owner_hash");
+  if(!salt||!h)return false;
+  var c=await sha256Hex(salt+"|"+pw);
+  return !!c&&c===h;
+}
+function ownerHashStored(){return !!slGet("sl_owner_hash")}
+function clearOwnerPass(){slDel("sl_owner_hash");slDel("sl_owner_salt");slDel("sl_reckey_hash");slDel("sl_reckey_salt")}
+async function saveRecKey(k){
+  var salt=randHex(16);
+  var h=await sha256Hex(salt+"|"+normRecKey(k));
+  if(!h)return false;
+  slSet("sl_reckey_salt",salt);slSet("sl_reckey_hash",h);
+  return true;
+}
+async function checkRecKey(k){
+  var salt=slGet("sl_reckey_salt"),h=slGet("sl_reckey_hash");
+  if(salt&&h){var c=await sha256Hex(salt+"|"+normRecKey(k));if(c)return c===h;}
+  if(ownerRecKey&&normRecKey(k)===ownerRecKey)return true;
+  return false;
+}
+function b64encodeBuf(buf){var b=new Uint8Array(buf),s="";for(var i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"")}
+function b64decodeBuf(str){str=(str||"").replace(/-/g,"+").replace(/_/g,"/");while(str.length%4)str+="=";var bin=atob(str),b=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)b[i]=bin.charCodeAt(i);return b.buffer}
+function bioIdStored(){return slGet("sl_bio_id")||""}
 var ownerPin="", panelUnlocked=false, pinFails=0, pinLockUntil=0;
 var PASS_FORMAT_MSG="Tu contraseña debe tener 3 números, 1 letra y 1 signo";
 function validOwnerPass(s){
@@ -4569,8 +4772,9 @@ function validOwnerPass(s){
   }
   return d===3&&l===1&&sy===1;
 }
-/* "create" = todavía no hay contraseña válida: primera vez, o el dueño traía un PIN viejo de 4 números que ya no sirve */
-function ownerPassMode(){return (!ownerPin||!validOwnerPass(ownerPin))?"create":"enter"}
+/* "create" = todavía no hay contraseña guardada (primera vez, o se reinstaló la app).
+   "enter" = hay un hash guardado: se entra comparando el hash, nunca el texto. */
+function ownerPassMode(){return ownerHashStored()?"enter":"create"}
 function pinLockLeft(){var ms=pinLockUntil-Date.now();return ms>0?ms:0}
 function pinLockMsg(){var s=Math.ceil(pinLockLeft()/1000),m=Math.floor(s/60),r=s%60;return "Acceso bloqueado por intentos fallidos. Espera "+(m>0?(m+" min"+(r?(" y "+r+" s"):"")):(r+" s"))+" e intenta de nuevo."}
 function setView(v){
@@ -4588,21 +4792,26 @@ function openPinModal(){
   var fg=$("pinForgot");if(fg)fg.style.display=(ownerPassMode()==="enter")?"block":"none";
   refreshBioUI();
   if(pinLockLeft()>0){if(t)t.textContent="El acceso está bloqueado temporalmente por intentos fallidos.";if(err)err.textContent=pinLockMsg()}
-  else if(ownerPassMode()==="create"){if(t)t.textContent=ownerPin?("Tu PIN anterior de 4 números ya no sirve: crea tu contraseña nueva de 5 caracteres con 3 números, 1 letra y 1 signo (por ejemplo 123a!), en cualquier orden. Al crearla verás una sola vez tu clave de recuperación: ten dónde anotarla."):("Primera vez aquí: crea tu contraseña de 5 caracteres con 3 números, 1 letra y 1 signo (por ejemplo 123a!), en cualquier orden. Tú la eliges ahorita; no hay ninguna contraseña de fábrica en esta app. Al crearla verás una sola vez tu clave de recuperación: ten dónde anotarla.")}
+  else if(ownerPassMode()==="create"){if(t)t.textContent=ownerPin?("Tu PIN anterior de 4 números ya no sirve: crea tu contraseña nueva de 5 caracteres con 3 números, 1 letra y 1 signo (por ejemplo 123a!), en cualquier orden. Al crearla verás una sola vez tu clave de recuperación: ten dónde anotarla."):("Primera vez aquí: crea tu contraseña de 5 caracteres con 3 números, 1 letra y 1 signo (por ejemplo 123a!), en cualquier orden. Tú la eliges ahorita; no hay ninguna contraseña de fábrica en esta app. Al crearla verás una sola vez tu clave de recuperación: ten dónde anotarla. Tu contraseña queda guardada en este teléfono: si reinstalas la app, se borra y tendrás que crear una nueva.")}
   else if(t)t.textContent="Ingresa tu contraseña de 5 caracteres para abrir tu panel. Solo tú, el dueño, puedes entrar: sin ella el panel no se abre de ninguna manera.";
   $("pinModal").classList.add("open");
   if(inp&&pinLockLeft()<=0)setTimeout(function(){try{inp.focus()}catch(e){}},60);
 }
 function closePinModal(){$("pinModal").classList.remove("open");var inp=$("pinInput");if(inp)inp.value=""}
-function tryPin(){
+async function tryPin(){
   var err=$("pinError"),inp=$("pinInput");
   if(pinLockLeft()>0){err.textContent=pinLockMsg();return}
   var val=inp?inp.value:"";
   if(ownerPassMode()==="create"){
     if(!validOwnerPass(val)){err.textContent=PASS_FORMAT_MSG;return}
-    ownerPin=val;pinFails=0;panelUnlocked=true;closePinModal();ownerRecKey=genRecKey();showRecKeyOnce();return;
+    var saved=false;
+    try{saved=await saveOwnerPass(val);}catch(e){saved=false;}
+    if(!saved){err.textContent="Este teléfono no guarda contraseñas de forma segura: la contraseña solo vale en esta sesión. Anota tu clave de recuperación.";ownerPin=val;pinFails=0;panelUnlocked=true;closePinModal();ownerRecKey=genRecKey();showRecKeyOnce();return}
+    ownerPin=val;pinFails=0;panelUnlocked=true;closePinModal();ownerRecKey=genRecKey();try{await saveRecKey(ownerRecKey);}catch(e){}showRecKeyOnce();return;
   }
-  if(val===ownerPin){pinFails=0;panelUnlocked=true;closePinModal();setView("vendor");toast("🔓 Bienvenido a tu panel privado");return}
+  var ok=false;
+  try{ok=await checkOwnerPass(val);}catch(e){ok=false;}
+  if(ok){pinFails=0;panelUnlocked=true;closePinModal();setView("vendor");toast("🔓 Bienvenido a tu panel privado");return}
   pinFails++;
   if(inp)inp.value="";
   if(navigator.vibrate){try{navigator.vibrate([80,40,80])}catch(e){}}
@@ -4610,29 +4819,32 @@ function tryPin(){
   else{err.textContent="Contraseña incorrecta. Intento "+pinFails+" de 3: al tercero, el acceso se bloquea por 5 minutos."}
 }
 var pinFormEl=$("pinForm");
-if(pinFormEl){pinFormEl.addEventListener("submit",function(e){e.preventDefault();tryPin()})}
+if(pinFormEl){pinFormEl.addEventListener("submit",function(e){e.preventDefault();try{var pr=tryPin();if(pr&&pr.catch)pr.catch(function(){});}catch(e2){}})}
 var accessLinkEl=$("accessLink");if(accessLinkEl)accessLinkEl.onclick=function(){switchView('panel');if(panelUnlocked){setView("vendor")}else{openPinModal()}};
 var pinCancelEl=$("pinCancel");if(pinCancelEl)pinCancelEl.onclick=closePinModal;
 function openChangePin(){$("changePinError").textContent="";$("changePinForm").reset();$("changePinModal").classList.add("open")}
 var changePinCancelEl=$("changePinCancel");if(changePinCancelEl)changePinCancelEl.onclick=function(){$("changePinModal").classList.remove("open")};
-var changePinFormEl=$("changePinForm");if(changePinFormEl)changePinFormEl.addEventListener("submit",function(e){e.preventDefault();
+var changePinFormEl=$("changePinForm");if(changePinFormEl)changePinFormEl.addEventListener("submit",async function(e){e.preventDefault();
   var cur=$("pinCurrent").value,n1=$("pinNew").value,n2=$("pinNew2").value,err=$("changePinError");
-  if(cur!==ownerPin){err.textContent="La contraseña actual no coincide.";return}
+  var curOk=false;try{curOk=await checkOwnerPass(cur);}catch(e2){curOk=false;}
+  if(!curOk){err.textContent="La contraseña actual no coincide.";return}
   if(!validOwnerPass(n1)){err.textContent=PASS_FORMAT_MSG;return}
   if(n1!==n2){err.textContent="La contraseña nueva no coincide en los dos campos.";return}
+  await saveOwnerPass(n1);
   ownerPin=n1;$("changePinModal").classList.remove("open");toast("✅ Contraseña cambiada. Úsala la próxima vez que entres por «acceso».");
 });
 /* DESBLOQUEO CON HUELLA (WebAuthn / biometría del propio teléfono) — la huella es un ATAJO, nunca
    un sustituto: la contraseña y la clave de recuperación siguen existiendo y funcionando igual.
    El dueño la activa UNA VEZ desde dentro de su panel («Guardar con huella»): el navegador crea una
    llave de acceso (passkey) DESCUBRIBLE que queda guardada en el teléfono, no en esta app.
-   Por eso no hace falta guardar el id en la app: al entrar, «Entrar con mi huella» pide la
-   verificación biométrica y el propio teléfono encuentra su llave aunque la app se haya
-   cerrado y reabierto (el id en memoria es solo un atajo dentro de la misma sesión). Si el
-   teléfono confirma al dueño, el panel se abre sin escribir la contraseña. Sin servidor no hay
-   verificación criptográfica remota: quien confirma la identidad es el propio teléfono. Si el
-   navegador no soporta WebAuthn o el teléfono no tiene huella registrada, se explica en una
-   línea en la misma pantalla de acceso y el acceso sigue siendo la contraseña de siempre. */
+   Aquí solo se guarda su id en localStorage para ofrecer «Entrar con mi huella» al abrir el panel:
+   al entrar, se pide la verificación biométrica y el propio teléfono encuentra su llave aunque la
+   app se haya cerrado y reabierto. Si el dueño reinstala la app, la huella guardada se borra y hay
+   que volverla a guardar desde el panel. Si el teléfono confirma al dueño, el panel se abre sin
+   escribir la contraseña. Sin servidor no hay verificación criptográfica remota: quien confirma la
+   identidad es el propio teléfono. Si el navegador no soporta WebAuthn o el teléfono no tiene huella
+   registrada, se explica en una línea en la misma pantalla de acceso y el acceso sigue siendo la
+   contraseña de siempre. */
 var bioCredId=null;
 function bioSupported(){return !!(window.isSecureContext&&window.PublicKeyCredential&&navigator.credentials&&navigator.credentials.create&&navigator.credentials.get)}
 function bioRandom(n){var b=new Uint8Array(n);if(window.crypto&&crypto.getRandomValues){crypto.getRandomValues(b)}else{for(var i=0;i<n;i++)b[i]=Math.floor(Math.random()*256)}return b}
@@ -4641,6 +4853,7 @@ function refreshBioUI(){
   var pb=$("pinBio"),bm=$("pinBioMsg");if(!pb)return;
   pb.style.display="none";if(bm)bm.style.display="none";
   if(ownerPassMode()!=="enter")return;
+  if(!bioIdStored())return;
   var noBio=function(msg){pb.style.display="none";if(bm){bm.textContent=msg;bm.style.display="block"}};
   if(!bioSupported()){noBio("Tu teléfono no tiene la huella disponible en este navegador: entra con tu contraseña, como siempre.");return}
   if(window.PublicKeyCredential&&PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable){
@@ -4663,6 +4876,7 @@ function registerBio(){
       timeout:60000,attestation:"none"
     }}).then(function(cred){
       bioCredId=cred?cred.rawId:null;
+      if(cred&&cred.rawId){try{slSet("sl_bio_id",b64encodeBuf(cred.rawId));slSet("sl_bio_on","1");}catch(e){}}
       var b=$("bioSaveBtn");if(b)b.textContent="👆 Huella guardada ✓";
       toast("👆 Huella guardada en tu teléfono. Cuando el panel esté bloqueado, entra con «Entrar con mi huella» sin escribir tu contraseña.");
     }).catch(function(){
@@ -4675,11 +4889,16 @@ function registerBio(){
     }).catch(function(){create()});
   }else{create()}
 }
+function refreshBioSaveBtn(){var b=$("bioSaveBtn");if(!b)return;if(bioIdStored())b.textContent="👆 Huella guardada ✓";}
 function unlockWithBio(){
   var err=$("pinError");
   if(pinLockLeft()>0){if(err)err.textContent=pinLockMsg();return}
   if(!bioSupported()){var bm=$("pinBioMsg");if(bm){bm.textContent="Tu teléfono no tiene la huella disponible en este navegador: entra con tu contraseña, como siempre.";bm.style.display="block"}return}
-  var opts={challenge:bioRandom(32),allowCredentials:bioCredId?[{type:"public-key",id:bioCredId}]:[],userVerification:"required",timeout:60000};
+  var allow=[];
+  var storedId=bioIdStored();
+  if(storedId){try{allow=[{type:"public-key",id:b64decodeBuf(storedId)}];}catch(e){allow=[]}}
+  else if(bioCredId){allow=[{type:"public-key",id:bioCredId}]}
+  var opts={challenge:bioRandom(32),allowCredentials:allow,userVerification:"required",timeout:60000};
   if(location.hostname)opts.rpId=location.hostname;
   navigator.credentials.get({publicKey:opts}).then(function(){
     pinFails=0;panelUnlocked=true;closePinModal();setView("vendor");toast("👆 Bienvenido a tu panel privado — entraste con tu huella");
@@ -4730,11 +4949,13 @@ function openRecover(){
 }
 var pinForgotEl=$("pinForgot");if(pinForgotEl)pinForgotEl.onclick=openRecover;
 var recoverCancelEl=$("recoverCancel");if(recoverCancelEl)recoverCancelEl.onclick=function(){$("recoverModal").classList.remove("open")};
-var recoverFormEl=$("recoverForm");if(recoverFormEl)recoverFormEl.addEventListener("submit",function(e){e.preventDefault();
+var recoverFormEl=$("recoverForm");if(recoverFormEl)recoverFormEl.addEventListener("submit",async function(e){e.preventDefault();
   var err=$("recoverError");
   if(recLockLeft()>0){err.textContent=recLockMsg();return}
   var k=normRecKey($("recKeyInput").value);
-  if(!ownerRecKey||k!==ownerRecKey){
+  var keyOk=false;
+  try{keyOk=await checkRecKey(k);}catch(e2){keyOk=false;}
+  if(!keyOk){
     recFails++;
     if(navigator.vibrate){try{navigator.vibrate([80,40,80])}catch(e2){}}
     if(recFails>=3){recLockUntil=Date.now()+5*60*1000;recFails=0;err.textContent="Clave incorrecta. Fueron 3 intentos fallidos seguidos: la recuperación se bloquea por 5 minutos."}
@@ -4771,17 +4992,20 @@ var recoverWaFormEl=$("recoverWaForm");if(recoverWaFormEl)recoverWaFormEl.addEve
   }
   waFails=0;recFails=0;
   ownerPin="";pinFails=0;pinLockUntil=0; /* la contraseña anterior queda borrada */
+  clearOwnerPass();
   recoverWaFormEl.style.display="none";
   var ni=$("recoverNewIntro");if(ni)ni.textContent="✅ Número confirmado: eres el dueño. Tu contraseña anterior quedó borrada. Crea tu contraseña nueva: 5 caracteres con 3 números, 1 letra y 1 signo (por ejemplo 123a!), en cualquier orden.";
   $("recoverNewForm").style.display="";
   var np=$("recNew");if(np)setTimeout(function(){try{np.focus()}catch(e2){}},60);
 });
-var recoverNewFormEl=$("recoverNewForm");if(recoverNewFormEl)recoverNewFormEl.addEventListener("submit",function(e){e.preventDefault();
+var recoverNewFormEl=$("recoverNewForm");if(recoverNewFormEl)recoverNewFormEl.addEventListener("submit",async function(e){e.preventDefault();
   var n1=$("recNew").value,n2=$("recNew2").value,err=$("recoverNewError");
   if(!validOwnerPass(n1)){err.textContent=PASS_FORMAT_MSG;return}
   if(n1!==n2){err.textContent="La contraseña nueva no coincide en los dos campos.";return}
   ownerPin=n1;pinFails=0;pinLockUntil=0;panelUnlocked=true;
+  try{await saveOwnerPass(n1);}catch(e2){}
   ownerRecKey=genRecKey();
+  try{await saveRecKey(ownerRecKey);}catch(e2){}
   $("recKeyShow2").textContent=fmtRecKey(ownerRecKey);
   $("recoverNewForm").style.display="none";$("recoverDone").style.display="";
 });
@@ -4805,7 +5029,7 @@ function renderWallet(){
   return '<div class="mini-card"><b>'+esc(l.name)+' '+(hasW?'<span class="tag">👛 En Wallet</span>':'<span class="tag">👛 Sin Wallet todavía</span>')+' '+(hasN?'<span class="tag">🔔 Avisos sí</span>':'<span class="tag">🔕 Avisos no</span>')+' '+(l.account&&l.email?'<span class="tag">🔐 Cuenta: '+esc(l.email)+'</span>':'<span class="tag">🔓 Sin cuenta</span>')+'</b><small>📲 Teléfono: 🔒 oculto — contacto solo por la app'+(hasW?'<br>✅ Este cliente ya la trae guardada: cuando el servicio de avisos esté conectado, tus avisos le llegarán aunque tenga la app cerrada.':'<br>👛 Todavía no guarda la tarjeta: es un extra opcional que se ofrece en su momento, nunca al entrar.')+(l.account&&l.email?'<br>🔐 Ya creó su cuenta con el correo '+esc(l.email)+' — con ese correo y su contraseña entrará a la app (su contraseña nunca se muestra).':'<br>🔓 Todavía no crea su cuenta: la crea solo si toca su bono de bienvenida (Fase 2).')+'</small><div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-ghost" style="min-height:38px" onclick="openAppMessageByLead('+idx+',\''+(hasW?"promo":"wallet")+'\')">'+(hasW?"💬 Mandar promo por la app":"👛 Invitar por la app a guardarla")+'</button></div></div>'}).join("");
 }
 function renderVendorTable(){var tb=$("prodTable");if(!tb)return;tb.innerHTML=products.map(function(p){var a=(typeof aiDiscountAdvice==="function")?aiDiscountAdvice(p.cost,p.price):{known:false,ok:false,margin:0,maxDisc:0};return "<tr><td>"+esc(p.emoji)+" "+esc(p.name)+"</td><td>"+esc(p.cat)+"</td><td>"+money(p.price)+"</td><td><input type=\"number\" min=\"0\" value=\""+(p.cost||"")+"\" placeholder=\"—\" style=\"max-width:84px;min-height:34px\" onchange=\"setProductCost("+p.id+",this.value)\"></td><td>"+p.stock+"</td><td>"+((typeof promoBadge==="function")?promoBadge(a):"")+"<br><small>"+(a.known?("Margen "+a.margin+"% · Desc. máx. seguro "+a.maxDisc+"%"):"Falta su costo")+"</small></td><td><button class=\"btn btn-ghost\" style=\"min-height:36px;padding:0 10px\" onclick=\"editProduct("+p.id+")\">Editar</button> <button class=\"btn btn-ghost\" style=\"min-height:36px;padding:0 10px\" onclick=\"deleteProduct("+p.id+")\">Quitar</button></td></tr>"}).join("");if(typeof renderPromoAdvisor==="function")renderPromoAdvisor()}
-function deleteProduct(id){products=products.filter(function(p){return p.id!==id});renderProducts();renderReviewMarquee();toast("Producto retirado del catálogo")}
+function deleteProduct(id){products=products.filter(function(p){return p.id!==id});deleteProductFromCloud(id);renderProducts();renderReviewMarquee();toast("Producto retirado del catálogo")}
 /* SUBIDA DIRECTA DE FOTOS Y VIDEO DESDE EL TELÉFONO (formulario de producto):
    los archivos se leen con URL.createObjectURL y viven solo en esta sesión, como todo lo demás de la app.
    Las URLs pegadas quedan como alternativa secundaria para quien ya tenga un enlace. */
@@ -4876,8 +5100,8 @@ if(full)ep.fullDesc=full;
 if(allImgs.length){ep.gallery=allImgs.concat((ep.gallery||[]).filter(function(g){return g.type==="video"}))}
 if(pUpVideo){ep.gallery=(ep.gallery||[]).filter(function(g){return g.type!=="video"});ep.gallery.push({type:"video",url:pUpVideo,blob:true,emoji:ep.emoji,bg:"#070B12",label:"Video"})}
 else{var vid2=$("pVideo").value.trim();if(vid2){ep.gallery=(ep.gallery||[]).filter(function(g){return g.type!=="video"});ep.gallery.push({type:"video",url:vid2,emoji:ep.emoji,bg:"#070B12",label:"Video"})}}
-cancelEditMode();e.target.reset();$("pStock").value=10;pUpPhotos=[];pUpVideo=null;renderPUpPreviews();var paBox2=$("pAiAdvice");if(paBox2)paBox2.style.display="none";renderProducts();if(typeof renderVendorTable==="function")renderVendorTable();toast("✅ Producto actualizado");return}
-products.unshift(np);e.target.reset();$("pStock").value=10;pUpPhotos=[];pUpVideo=null;renderPUpPreviews();var paBox=$("pAiAdvice");if(paBox)paBox.style.display="none";renderProducts();toast("🚀 Producto publicado con su ficha completa: galería, descripción y opiniones")});
+cancelEditMode();e.target.reset();$("pStock").value=10;pUpPhotos=[];pUpVideo=null;renderPUpPreviews();var paBox2=$("pAiAdvice");if(paBox2)paBox2.style.display="none";renderProducts();if(typeof renderVendorTable==="function")renderVendorTable();saveProductToCloud(ep);toast("✅ Producto actualizado");return}
+products.unshift(np);saveProductToCloud(np);e.target.reset();$("pStock").value=10;pUpPhotos=[];pUpVideo=null;renderPUpPreviews();var paBox=$("pAiAdvice");if(paBox)paBox.style.display="none";renderProducts();toast("🚀 Producto publicado con su ficha completa: galería, descripción y opiniones")});
 /* ASESOR EN VIVO DEL FORMULARIO MANUAL: al escribir costo y precio, Smart calcula al momento */
 function updPAdvice(){
  var box=$("pAiAdvice");if(!box)return;
@@ -5072,6 +5296,8 @@ $("prizeForm").addEventListener("submit",function(e){
   accountCreated=true;
   var rcRec2=ensureRefCode(customerAccount.name||email.split("@")[0],"cliente");customerAccount.refCode=rcRec2.code;myRefCode=rcRec2.code;
   accountLoggedIn=true;
+  /* La cuenta también se crea en Firebase Auth (si hay conexión): así queda guardada. */
+  try{createCloudAccount(email,p1,customerAccount.name||"",customerAccount.phone||"",rcRec2.code).then(function(cloud){if(cloud&&cloud.uid){customerAccount.firebaseUid=cloud.uid;customerAccount.cloud=true;}}).catch(function(){});}catch(e){}
   var wpct=wbPct();
   var wcode=makeCode("HOLA"+wpct);
   discountCodes.unshift({code:wcode,name:phase1?phase1.name:email.split("@")[0],phone:phase1?phase1.phone:"",kind:"Fase 2 · Bono de bienvenida",used:false,created:new Date(),pct:wpct,vendorCode:customerAccount.vendorCode});
@@ -5111,13 +5337,23 @@ function renderLoginState(){
 }
 function leadByEmail(email){for(var i=0;i<leads.length;i++){if(leads[i].email&&leads[i].email.toLowerCase()===email)return leads[i]}return null}
 function closeAccountGoShop(){switchView('catalogo');toast("🛍️ A comprar: tu nombre y tu WhatsApp ya van llenos en tu carrito")}
-function logoutAccount(){accountLoggedIn=false;var lp=$("loginPass");if(lp)lp.value="";renderLoginState();toast("👋 Sesión cerrada. Tu cuenta sigue creada: entra cuando quieras con tu correo y tu contraseña.")}
+function logoutAccount(){accountLoggedIn=false;try{if(typeof firebase!=="undefined"&&firebase.auth)firebase.auth().signOut();}catch(e){}var lp=$("loginPass");if(lp)lp.value="";renderLoginState();toast("👋 Sesión cerrada. Tu cuenta sigue creada: entra cuando quieras con tu correo y tu contraseña.")}
 var loginFormEl=$("loginForm");
-if(loginFormEl)loginFormEl.addEventListener("submit",function(e){
+if(loginFormEl)loginFormEl.addEventListener("submit",async function(e){
  e.preventDefault();
  var em=($("loginEmail").value||"").trim().toLowerCase();
  var pw=$("loginPass").value||"";
  var err=$("loginError");
+ /* Primero se intenta entrar con Firebase Auth (la cuenta guardada en la nube).
+    Si no hay cuenta en la nube o no hay conexión, se usa la cuenta local de la sesión. */
+ var authOk=false;
+ try{
+   if(typeof firebase!=="undefined"&&firebase.auth){
+     var cred=await firebase.auth().signInWithEmailAndPassword(em,pw);
+     if(cred&&cred.user){await restoreAccountFromAuth(cred.user);authOk=true;}
+   }
+ }catch(e2){authOk=false;}
+ if(authOk){err.textContent="";var lp0=$("loginPass");if(lp0)lp0.value="";accountLoggedIn=true;if(typeof renderLoginState==="function")renderLoginState();toast("🔓 Bienvenido de nuevo");return;}
  if(!acctExists()){err.textContent="Todavía no hay una cuenta creada en esta app. Tu cuenta se crea al confirmar tu primera compra (en tu carrito) o al reclamar tu bono de bienvenida.";return}
  if(em!==customerAccount.email){err.textContent="Ese correo no coincide con la cuenta creada en esta app. Escribe el correo con el que quedó tu cuenta.";$("loginEmail").focus();return}
  if(pw!==customerAccount.pass){err.textContent="Contraseña incorrecta. Escríbela igual que cuando creaste tu cuenta.";$("loginPass").focus();return}
@@ -5419,7 +5655,7 @@ $("impPublish").onclick=function(){
  if(!drafts.length)return; var n=0;
  drafts.slice().forEach(function(d){
   var np={id:Date.now()+n,name:d.name,price:Math.max(1,d.price),cost:d.cost,old:d.market>d.price?d.market:0,cat:d.cat,stock:d.stock,emoji:CAT_EMOJI[d.cat]||"📦",bg:"#DDE4EE",rating:5,sold:0,desc:"Producto subido con la subida inteligente de Smart. Precio calculado con tu margen y comparado contra el mercado.",envio:false};
-  seedProductMedia(np);np.reviews=[];np.ratingCount=0;np.questions=[];products.unshift(np);n++});
+  seedProductMedia(np);np.reviews=[];np.ratingCount=0;np.questions=[];products.unshift(np);saveProductToCloud(np);n++});
  drafts=[];renderDrafts();renderProducts();toast("🚀 "+n+" producto(s) publicados en el catálogo con su precio final");showPush("🤖 Subida inteligente lista","Smart publicó "+n+" producto(s) nuevos en tu catálogo, ya con precio de venta.");
 };
 
@@ -6744,6 +6980,7 @@ renderSellerView();
 if(activeVendorCode){setTimeout(function(){showPush("🔗 Entraste por el link de tu vendedor","Código "+activeVendorCode+": tus compras desde este link le dan comisión a tu vendedor y tu ticket se enruta a SU WhatsApp. Tu número nunca se le muestra en su base: solo ve tu nombre.")},3200)}
 
 renderChips();renderProducts();updateCartUI();
+initCloudPersistence();
 /* Apertura rápida: primero se pinta el catálogo; las demás secciones se
    dibujan en segundo plano, en un turno libre, para que abrir no cargue
    todo al mismo tiempo ni deje la pantalla en blanco o congelada. */
@@ -7972,6 +8209,10 @@ cardBoot();
 </script>
 <script>
 /* ===== FCM (notificaciones reales) — SmartLeads, proyecto smartleads-d9386 =====
+   RESPALDO desde 2026-11-29: el opt-in de avisos ya no pasa por FCM; ahora va por
+   OneSignal (ver bloque ONESIGNAL más abajo). Este código FCM se queda: el token
+   ya no se pide en el opt-in, pero los envíos MANUALES desde la consola de
+   Firebase siguen llegando por firebase-messaging-sw.js.
    El permiso NUNCA se pide al entrar. Se pregunta una sola vez por sesión: al
    seguir comprando justo después de reclamar el bono, y una segunda vez tras la
    primera compra (si la primera vez dijo que no). También se puede activar con
@@ -8006,6 +8247,10 @@ function fcmMarkGranted(){
   walletStats.notifOn++;alertsOn=true;syncLeadFlags();updateStats();
   if(navigator.vibrate){try{navigator.vibrate(60)}catch(e){}}
 }
+/* RESPALDO FCM (2026-11-29): esta función ya NO se usa en el opt-in — los tres
+   botones de avisos ahora llaman a osEnableNotifications (OneSignal). Se queda
+   por si algún día se vuelve a FCM y porque los envíos manuales de consola
+   siguen usando el token FCM guardado. */
 function fcmEnableNotifications(fromBtn){
   if(alertsOn){toast("🔔 Ya tienes los avisos activados");return;}
   if(!("Notification" in window)){toast("⚠️ Este navegador no admite avisos");return;}
@@ -8053,7 +8298,7 @@ function fcmEnableNotifications(fromBtn){
    tras la compra se ofrece una sola vez por teléfono (sl_notif_2nd). */
 function askNotifPrompt(context){
   if(alertsOn)return;
-  if(!("Notification" in window)||!fcmReady)return;
+  if(!("Notification" in window)||(!osKeyReady()&&!fcmReady))return;
   if(Notification.permission==="denied")return;
   if(fcmAskedThisSession||notifPromptShownThisSession)return;
   if(context==="compra"){
@@ -8083,10 +8328,97 @@ $("notifAskNo").onclick=function(){
 })();
 </script>
 <script>
-/* PWA: se registra el service worker (sw.js) para que la instalación de la app se pueda disparar.
-   sw.js carga dentro de sí el manejador FCM (firebase-messaging-sw.js): los avisos reales
-   ya funcionan con la app cerrada. Si el registro falla (iframe, archivo ausente), la app sigue igual. */
-if("serviceWorker" in navigator){window.addEventListener("load",function(){try{var reg=navigator.serviceWorker.register("sw.js");if(reg&&reg.catch)reg.catch(function(){})}catch(e){}})}
+/* ============ AVISOS POR ONESIGNAL (banner) — SmartLeads ============
+   OneSignal Web Push, plan gratis, SIN tarjeta. Es el sistema de avisos que
+   salen como BANNER por encima de otras apps: OneSignal manda en prioridad
+   alta (10, la recomendada por OneSignal) y el aviso aparece arriba de la
+   pantalla aunque el cliente esté en otra app. Documentación oficial (SDK v16,
+   User Model): onesignal.com/docs — Web SDK setup / Web SDK reference /
+   OneSignal service worker. El App ID es PÚBLICO por diseño (va en el código
+   de la página, como el apiKey de Firebase); lo único secreto de OneSignal es
+   la REST API Key, que NUNCA va aquí: solo se usa para mandar desde fuera
+   (ver NOTAS-ONESIGNAL.md). Mientras siga el placeholder de abajo, los avisos
+   muestran el aviso honesto de que aún no están activados y nada se rompe. */
+var ONESIGNAL_APP_ID="13d78649-a311-4e9f-b499-8f9ddc5b305c";
+function osKeyReady(){return typeof ONESIGNAL_APP_ID==="string"&&ONESIGNAL_APP_ID&&ONESIGNAL_APP_ID.indexOf("PON_AQUI")!==0;}
+var osAskedThisSession=false;
+window.OneSignalDeferred=window.OneSignalDeferred||[];
+if(osKeyReady()){
+  OneSignalDeferred.push(async function(OneSignal){
+    try{
+      await OneSignal.init({
+        appId:ONESIGNAL_APP_ID,
+        notifyButton:{enable:false},
+        welcomeNotification:{disable:true},
+        autoResubscribe:true,
+        serviceWorkerPath:"OneSignalSDKWorker.js",
+        serviceWorkerParam:{scope:"/"}
+      });
+      try{
+        if(OneSignal.User&&OneSignal.User.PushSubscription&&OneSignal.User.PushSubscription.optedIn){osMarkGranted();}
+        OneSignal.User.PushSubscription.addEventListener("change",function(ev){
+          if(ev&&ev.current&&ev.current.optedIn){osMarkGranted();}
+        });
+      }catch(e){}
+    }catch(e){}
+  });
+}
+function osMarkGranted(){if(alertsOn)return;fcmMarkGranted();}
+function osEnableNotifications(fromBtn){
+  if(alertsOn){toast("🔔 Ya tienes los avisos activados");return;}
+  if(!("Notification" in window)){toast("⚠️ Este navegador no admite avisos");return;}
+  if(!osKeyReady()){toast("🔔 Los avisos todavía no están activados: falta conectar OneSignal en la app");return;}
+  if(Notification.permission==="denied"){toast("🔕 Los avisos están bloqueados para este sitio: actívalos en los ajustes de tu navegador");return;}
+  if(osAskedThisSession&&Notification.permission!=="granted"){toast("🔕 Puedes activar los avisos cuando quieras con el botón 🔔 Avisos");return;}
+  var settled=false;
+  var done=function(ok,msg){
+    if(settled)return;settled=true;
+    if(ok){osMarkGranted();var pb=$("prizeNotifBtn");if(pb)pb.textContent="🔔 Avisos activados ✓";}
+    if(fromBtn==="premio"){var b=$("prizeNotifBtn");if(b)b.textContent=ok?"🔔 Avisos activados ✓":"🔔 Activar avisos de promos";}
+    if(fromBtn==="avisos"){openPerks();}
+    toast(msg);
+  };
+  osAskedThisSession=true;
+  var ran=false;
+  try{
+    OneSignalDeferred.push(async function(OneSignal){
+      ran=true;
+      try{
+        await OneSignal.User.PushSubscription.optIn();
+        var ok=false;try{ok=!!(OneSignal.User&&OneSignal.User.PushSubscription&&OneSignal.User.PushSubscription.optedIn);}catch(e){}
+        if(ok){done(true,"🔔 Avisos activados: las promos te llegarán a tu teléfono");return;}
+        var h=function(ev){if(ev&&ev.current&&ev.current.optedIn){done(true,"🔔 Avisos activados: las promos te llegarán a tu teléfono");}};
+        try{OneSignal.User.PushSubscription.addEventListener("change",h);}catch(e){}
+        setTimeout(function(){
+          if(settled)return;
+          var ok2=false;try{ok2=!!(OneSignal.User&&OneSignal.User.PushSubscription&&OneSignal.User.PushSubscription.optedIn);}catch(e){}
+          if(ok2){done(true,"🔔 Avisos activados: las promos te llegarán a tu teléfono");}
+          else{done(false,"🔕 No se activaron los avisos: puedes activarlos cuando quieras con el botón 🔔 Avisos");}
+        },4000);
+      }catch(e){done(false,"⚠️ No se pudo activar el aviso en este momento, inténtalo luego");}
+    });
+  }catch(e){done(false,"⚠️ No se pudo activar el aviso en este momento, inténtalo luego");return;}
+  setTimeout(function(){if(!ran){done(false,"⚠️ No se pudo activar el aviso en este momento, inténtalo luego");}},6000);
+}
+/* Re-cableado OneSignal: los tres puntos de entrada del opt-in (modal tras el
+   bono / segunda oportunidad, botón del premio y botón 🔔 Avisos de Extras)
+   ahora llaman a osEnableNotifications. fcmEnableNotifications queda como
+   respaldo (envíos manuales desde la consola de Firebase), ya no se usa aquí. */
+(function(){
+  var y=$("notifAskYes");if(y)y.onclick=function(){$("notifAskModal").classList.remove("open");osEnableNotifications("prompt");};
+  var p=$("prizeNotifBtn");if(p)p.onclick=function(){osEnableNotifications("premio");};
+  var k=$("perkNotifBtn");if(k)k.onclick=function(){osEnableNotifications("avisos");};
+})();
+</script>
+<script>
+/* PWA: se registra el service worker COMBINADO (OneSignalSDKWorker.js) para que la
+   instalación de la app se pueda disparar. Ese archivo importa dentro de sí el sw.js
+   de la PWA (instalación + caché), el worker de OneSignal (avisos banner) y, a través
+   de sw.js, el manejador FCM (firebase-messaging-sw.js, respaldo). Sigue habiendo UN
+   solo service worker: si se registraran sw.js y OneSignalSDKWorker.js por separado,
+   se pelearían por el mismo alcance. Si el registro falla (iframe, archivo ausente),
+   la app sigue igual. */
+if("serviceWorker" in navigator){window.addEventListener("load",function(){try{var reg=navigator.serviceWorker.register("OneSignalSDKWorker.js");if(reg&&reg.catch)reg.catch(function(){})}catch(e){}})}
 </script>
 </body>
 </html>
