@@ -3760,6 +3760,7 @@ function renderPromoAdvisor(){
 function setProductCost(id,val){
  var p=findAnyProduct(id);if(!p)return;
  p.cost=Math.max(0,+val||0);
+ try{saveProductsLocal()}catch(e){}
  renderPromoAdvisor();if(typeof renderVendorTable==="function")renderVendorTable();if(typeof renderSellerPromoAdvice==="function")renderSellerPromoAdvice();
  toast("🤖 Costo guardado: Smart recalculó si «"+p.name+"» admite promoción");
 }
@@ -4281,8 +4282,14 @@ document.addEventListener("focusout",function(){
 /* COBRO CON TARJETA (Mercado Pago). La Public Key ES pública y sí puede ir en la app:
    se copia del panel de Developers de Mercado Pago (Tus integraciones -> Public Key).
    Mientras siga el texto de abajo, el cobro con tarjeta muestra un aviso honesto y no cobra.
-   El Access Token NUNCA va aquí: vive como secreto en la función createPayment. */
-var MP_PUBLIC_KEY="PON_AQUI_TU_PUBLIC_KEY";
+   El Access Token NUNCA va aquí: vive como variable de entorno en la función
+   createPayment de Netlify. */
+var MP_PUBLIC_KEY="APP_USR-f72aae19-6ad9-44d1-941d-bbeb46dc391f";
+/* COBRO POR NETLIFY (sin Firebase Blaze): la función createPayment vive en Netlify
+   (plan gratis, sin tarjeta) y la app la llama por HTTPS. Cuando el sitio de Netlify
+   esté creado, pega aquí su URL completa, que termina en /.netlify/functions/createPayment. */
+var NETLIFY_PAY_URL="PON_AQUI_TU_URL_NETLIFY";
+function netlifyPayReady(){return typeof NETLIFY_PAY_URL==="string"&&NETLIFY_PAY_URL&&NETLIFY_PAY_URL.indexOf("PON_AQUI")!==0&&NETLIFY_PAY_URL.indexOf("https://")===0}
 function mpKeyReady(){return typeof MP_PUBLIC_KEY==="string"&&MP_PUBLIC_KEY&&MP_PUBLIC_KEY.indexOf("PON_AQUI")!==0}
 function toggleCardForm(){var b=$("cardFormBox");if(b)b.style.display=(payMethod==="Tarjeta")?"block":"none"}
 function mpRejectText(d){var m={"cc_rejected_bad_filled_card_number":"Revisa el número de la tarjeta.","cc_rejected_bad_filled_date":"Revisa la fecha de vencimiento.","cc_rejected_bad_filled_security_code":"Revisa el CVV.","cc_rejected_bad_filled_other":"Revisa los datos de la tarjeta.","cc_rejected_insufficient_amount":"La tarjeta no tiene fondos suficientes.","cc_rejected_call_for_authorize":"Tu banco no autorizó el pago. Llama a tu banco o usa otra tarjeta.","cc_rejected_card_disabled":"La tarjeta está deshabilitada. Usa otra tarjeta.","cc_rejected_duplicated_payment":"Ese pago ya se hizo. Revisa tu ticket.","cc_rejected_high_risk":"El pago fue rechazado por seguridad. Usa otra tarjeta."};return m[d]||"El banco rechazó la tarjeta. Revisa los datos o usa otra tarjeta."}
@@ -4309,20 +4316,14 @@ async function chargeCardWithMP(total,folioPreview,payerEmail){
     tokenId=tok&&tok.id?tok.id:"";
   }catch(e){var m="No se pudo verificar la tarjeta. Revisa los datos.";if(errEl)errEl.textContent=m;toast("💳 "+m);return{ok:false}}
   if(!tokenId){var m2="No se pudo verificar la tarjeta. Revisa los datos.";if(errEl)errEl.textContent=m2;toast("💳 "+m2);return{ok:false}}
-  if(typeof firebase==="undefined"||!firebase.functions){toast("💳 El cobro con tarjeta en la app aún no está activado. Elige Efectivo o Transferencia por ahora.");return{ok:false}}
-  var res;
+  if(!netlifyPayReady()){toast("💳 El cobro con tarjeta en la app aún no está activado. Elige Efectivo o Transferencia por ahora.");return{ok:false}}
+  var d={};
   try{
-    var fn=firebase.functions().httpsCallable("createPayment");
-    res=await fn({cardToken:tokenId,amount:Math.round(total),description:"Compra SmartLeads "+folioPreview,payerEmail:payerEmail,folio:folioPreview});
+    var resp=await fetch(NETLIFY_PAY_URL,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({cardToken:tokenId,amount:Math.round(total),description:"Compra SmartLeads "+folioPreview,payerEmail:payerEmail,folio:folioPreview})});
+    d=await resp.json();
   }catch(e){
-    var code=e&&e.code?e.code:"";
-    if(code==="unauthenticated"){toast("💳 El cobro con tarjeta en la app aún no está activado. Elige Efectivo o Transferencia por ahora.");}
-    else if(code==="not-found"){toast("💳 El cobro con tarjeta en la app aún no está publicado. Elige Efectivo o Transferencia por ahora.");}
-    else if(code==="failed-precondition"){toast("💳 El cobro con tarjeta aún no está configurado. Elige Efectivo o Transferencia por ahora.");}
-    else{var em="No se pudo cobrar la tarjeta. Intenta de nuevo.";if(errEl)errEl.textContent=em;toast("💳 "+em);}
-    return{ok:false};
+    var em="No se pudo cobrar la tarjeta. Intenta de nuevo.";if(errEl)errEl.textContent=em;toast("💳 "+em);return{ok:false};
   }
-  var d=res&&res.data?res.data:{};
   if(d.status==="approved"){return{ok:true,paymentId:d.paymentId||""}}
   if(d.status==="pending"){var pm="Tu pago quedó en revisión por el banco. No se generó el pedido; revisa con tu banco.";if(errEl)errEl.textContent=pm;toast("💳 "+pm);return{ok:false}}
   var rm=mpRejectText(d.detail||"");if(errEl)errEl.textContent=rm;toast("💳 "+rm);return{ok:false};
@@ -4447,6 +4448,12 @@ async function deleteProductFromCloud(id){
   try{var user=await ensureCloudAuth();if(!user)return;await db.collection("products").doc(String(id)).delete();}
   catch(e){}
 }
+/* RESPALDO LOCAL DE PRODUCTOS (por si la nube falla): guarda el catálogo propio
+   en este teléfono, sin fotos (para no llenar el almacenamiento). Al arrancar,
+   los productos guardados se suman a los de ejemplo y a los de la nube. */
+function stripForLocal(p){return{id:p.id,name:p.name,price:p.price,cost:p.cost||0,old:p.old||0,cat:p.cat,stock:p.stock,emoji:p.emoji||"📦",desc:p.desc||"",fullDesc:p.fullDesc||"",envio:!!p.envio,refPct:p.refPct||0,excl:!!p.excl,sold:p.sold||0,rating:p.rating||5}}
+function saveProductsLocal(){try{var mine=products.filter(function(p){return!seedProductIds[p.id]});slSet("sl_products",JSON.stringify(mine.map(stripForLocal)))}catch(e){}}
+function loadProductsLocal(){try{var raw=slGet("sl_products");if(!raw)return;var list=JSON.parse(raw)||[];var ids={};products.forEach(function(p){ids[p.id]=true});list.forEach(function(sp){if(!sp||!sp.id||ids[sp.id])return;var p=stripForLocal(sp);seedProductMedia(p);p.reviews=[];p.ratingCount=0;p.questions=[];products.push(p);ids[p.id]=true})}catch(e){}}
 async function saveOrderToCloud(o){
   var db=getDb();if(!db)return;
   try{
@@ -4491,6 +4498,7 @@ async function restoreAccountFromAuth(user){
 }
 function initCloudPersistence(){
   try{refreshBioSaveBtn();}catch(e){}
+  try{if(typeof loadProductsLocal==="function"){loadProductsLocal();if(typeof renderProducts==="function")renderProducts();}}catch(e){}
   waitForFirebase(0);
 }
 function waitForFirebase(tries){
@@ -5029,23 +5037,62 @@ function renderWallet(){
   return '<div class="mini-card"><b>'+esc(l.name)+' '+(hasW?'<span class="tag">👛 En Wallet</span>':'<span class="tag">👛 Sin Wallet todavía</span>')+' '+(hasN?'<span class="tag">🔔 Avisos sí</span>':'<span class="tag">🔕 Avisos no</span>')+' '+(l.account&&l.email?'<span class="tag">🔐 Cuenta: '+esc(l.email)+'</span>':'<span class="tag">🔓 Sin cuenta</span>')+'</b><small>📲 Teléfono: 🔒 oculto — contacto solo por la app'+(hasW?'<br>✅ Este cliente ya la trae guardada: cuando el servicio de avisos esté conectado, tus avisos le llegarán aunque tenga la app cerrada.':'<br>👛 Todavía no guarda la tarjeta: es un extra opcional que se ofrece en su momento, nunca al entrar.')+(l.account&&l.email?'<br>🔐 Ya creó su cuenta con el correo '+esc(l.email)+' — con ese correo y su contraseña entrará a la app (su contraseña nunca se muestra).':'<br>🔓 Todavía no crea su cuenta: la crea solo si toca su bono de bienvenida (Fase 2).')+'</small><div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-ghost" style="min-height:38px" onclick="openAppMessageByLead('+idx+',\''+(hasW?"promo":"wallet")+'\')">'+(hasW?"💬 Mandar promo por la app":"👛 Invitar por la app a guardarla")+'</button></div></div>'}).join("");
 }
 function renderVendorTable(){var tb=$("prodTable");if(!tb)return;tb.innerHTML=products.map(function(p){var a=(typeof aiDiscountAdvice==="function")?aiDiscountAdvice(p.cost,p.price):{known:false,ok:false,margin:0,maxDisc:0};return "<tr><td>"+esc(p.emoji)+" "+esc(p.name)+"</td><td>"+esc(p.cat)+"</td><td>"+money(p.price)+"</td><td><input type=\"number\" min=\"0\" value=\""+(p.cost||"")+"\" placeholder=\"—\" style=\"max-width:84px;min-height:34px\" onchange=\"setProductCost("+p.id+",this.value)\"></td><td>"+p.stock+"</td><td>"+((typeof promoBadge==="function")?promoBadge(a):"")+"<br><small>"+(a.known?("Margen "+a.margin+"% · Desc. máx. seguro "+a.maxDisc+"%"):"Falta su costo")+"</small></td><td><button class=\"btn btn-ghost\" style=\"min-height:36px;padding:0 10px\" onclick=\"editProduct("+p.id+")\">Editar</button> <button class=\"btn btn-ghost\" style=\"min-height:36px;padding:0 10px\" onclick=\"deleteProduct("+p.id+")\">Quitar</button></td></tr>"}).join("");if(typeof renderPromoAdvisor==="function")renderPromoAdvisor()}
-function deleteProduct(id){products=products.filter(function(p){return p.id!==id});deleteProductFromCloud(id);renderProducts();renderReviewMarquee();toast("Producto retirado del catálogo")}
+function deleteProduct(id){products=products.filter(function(p){return p.id!==id});deleteProductFromCloud(id);try{saveProductsLocal()}catch(e){};renderProducts();renderReviewMarquee();toast("Producto retirado del catálogo")}
 /* SUBIDA DIRECTA DE FOTOS Y VIDEO DESDE EL TELÉFONO (formulario de producto):
-   los archivos se leen con URL.createObjectURL y viven solo en esta sesión, como todo lo demás de la app.
-   Las URLs pegadas quedan como alternativa secundaria para quien ya tenga un enlace. */
-var pUpPhotos=[]; /* URLs temporales de las fotos subidas, en orden */
+   las FOTOS se comprimen a JPEG (máx. 1000 px) y se guardan DENTRO del producto,
+   así sí se quedan en la nube y se ven al recargar. El VIDEO sigue viviendo solo
+   en esta sesión (blob:), como antes. Las URLs pegadas quedan como alternativa
+   secundaria para quien ya tenga un enlace. */
+var pUpPhotos=[]; /* fotos del producto, ya comprimidas (data URL JPEG) */
 var pUpVideo=null; /* URL temporal del video subido */
+var pUpCompressing=0; /* fotos procesándose: no publicar hasta que terminen */
 function renderPUpPreviews(){
  var box=$("pPhotoPreviews");if(box){box.innerHTML=pUpPhotos.map(function(u,i){return '<div class="up-thumb"><img src="'+u+'" alt="Foto subida '+(i+1)+'">'+(photoStyleOn()?'<span class="up-style">📸 Estilo fijo</span>':"")+'<button type="button" onclick="removePUpPhoto('+i+')" aria-label="Quitar foto '+(i+1)+'">✕</button></div>'}).join("")}
  var vb=$("pVideoPreview");if(vb){vb.innerHTML=pUpVideo?('<div class="up-video"><video controls playsinline src="'+pUpVideo+'"></video></div><button type="button" class="btn btn-ghost" style="width:100%;margin-top:8px" onclick="removePUpVideo()">🗑️ Quitar video subido</button>'):""}
 }
 function removePUpPhoto(i){try{URL.revokeObjectURL(pUpPhotos[i])}catch(e){}pUpPhotos.splice(i,1);renderPUpPreviews()}
 function removePUpVideo(){if(pUpVideo){try{URL.revokeObjectURL(pUpVideo)}catch(e){}pUpVideo=null}renderPUpPreviews()}
+function compressPhotoFile(file,cb){
+ try{
+  var rd=new FileReader();
+  rd.onload=function(){
+   try{
+    var img=new Image();
+    img.onload=function(){
+     try{
+      var MAX=1000,w=img.naturalWidth||img.width,h=img.naturalHeight||img.height,sc=Math.min(1,MAX/Math.max(w,h));
+      var cv=document.createElement("canvas");cv.width=Math.max(1,Math.round(w*sc));cv.height=Math.max(1,Math.round(h*sc));
+      cv.getContext("2d").drawImage(img,0,0,cv.width,cv.height);
+      cb(cv.toDataURL("image/jpeg",0.78));
+     }catch(e2){cb(null)}
+    };
+    img.onerror=function(){cb(null)};
+    img.src=String(rd.result||"");
+   }catch(e){cb(null)}
+  };
+  rd.onerror=function(){cb(null)};
+  rd.readAsDataURL(file);
+ }catch(e){cb(null)}
+}
 function addPUpFiles(input,multiple){
  var files=input.files;if(!files||!files.length)return;
- var added=0;
- for(var i=0;i<files.length;i++){pUpPhotos.push(URL.createObjectURL(files[i]));added++;if(!multiple)break}
- input.value="";renderPUpPreviews();noteStyledPhotos(added);toast(photoStyleOn()?"📸 Foto(s) lista(s): pasaron por tu estilo fijo — producto idéntico, mejor fondo, luz y escena — y se ven en la ficha al publicar":"📷 Foto(s) lista(s): se verán en la ficha al publicar")
+ var list=[];for(var i=0;i<files.length;i++){list.push(files[i]);if(!multiple)break}
+ input.value="";
+ var ready=0,failed=0;
+ list.forEach(function(f){
+  if(!f||!f.type||f.type.indexOf("image/")!==0){failed++;return}
+  pUpCompressing++;
+  compressPhotoFile(f,function(dataUrl){
+   pUpCompressing--;
+   if(dataUrl){pUpPhotos.push(dataUrl);ready++;renderPUpPreviews();noteStyledPhotos(1);}
+   else{failed++;}
+   if(pUpCompressing===0){
+    if(ready>0)toast(photoStyleOn()?"📸 Foto(s) lista(s): pasaron por tu estilo fijo — producto idéntico, mejor fondo, luz y escena — y se ven en la ficha al publicar":"📷 Foto(s) lista(s): se verán en la ficha al publicar");
+    else if(failed>0)toast("⚠️ Esa foto no se pudo procesar, intenta con otra");
+   }
+  });
+ });
+ if(list.length)toast("📷 Procesando foto(s)... en un momento se ven en la ficha");
 }
 var pGalEl=$("pPhotosGallery");if(pGalEl)pGalEl.addEventListener("change",function(){addPUpFiles(this,true)});
 var pCamEl=$("pPhotoCamera");if(pCamEl)pCamEl.addEventListener("change",function(){addPUpFiles(this,false)});
@@ -5084,12 +5131,17 @@ function cancelEditMode(){
  var b=$("productFormSubmit");if(b)b.textContent="Publicar producto";
  var catSel=$("pCat");if(catSel){var extras=catSel.querySelectorAll("option[data-edit-extra]");for(var i=extras.length-1;i>=0;i--){catSel.removeChild(extras[i])}}
 }
-$("productForm").addEventListener("submit",function(e){e.preventDefault();var np={id:Date.now(),name:$("pName").value.trim(),price:+$("pPrice").value||0,cost:+$("pCost").value||0,old:+$("pOld").value||0,cat:$("pCat").value,stock:+$("pStock").value||0,emoji:$("pEmoji").value.trim()||"📦",bg:"#DDE4EE",rating:5,sold:0,desc:$("pDesc").value.trim()||"Producto de venta directa.",envio:$("pEnvio").checked};seedProductMedia(np);np.reviews=[];np.ratingCount=0;np.questions=[];
+$("productForm").addEventListener("submit",function(e){e.preventDefault();if(pUpCompressing>0){toast("⏳ Espera tantito, estoy procesando tu foto...");return}var np={id:Date.now(),name:$("pName").value.trim(),price:+$("pPrice").value||0,cost:+$("pCost").value||0,old:+$("pOld").value||0,cat:$("pCat").value,stock:+$("pStock").value||0,emoji:$("pEmoji").value.trim()||"📦",bg:"#DDE4EE",rating:5,sold:0,desc:$("pDesc").value.trim()||"Producto de venta directa.",envio:$("pEnvio").checked};seedProductMedia(np);np.reviews=[];np.ratingCount=0;np.questions=[];
  var full=$("pFullDesc").value.trim();if(full)np.fullDesc=full;
  var upImgs=pUpPhotos.map(function(u,i){return{type:"image",url:u,bg:"#DDE4EE",label:styledPhotoLabel("Foto "+(i+1)),styled:photoStyleOn()}});
  var imgs=$("pImages").value.split(/\n+/).map(function(s){return s.trim()}).filter(Boolean);
  var allImgs=upImgs.concat(imgs.map(function(u,i){return{type:"image",url:u,bg:"#DDE4EE",label:styledPhotoLabel("Foto "+(upImgs.length+i+1)),styled:photoStyleOn()}}));
  noteStyledPhotos(imgs.length);
+ /* Las fotos viajan dentro del documento de la nube (límite ~1 MB): si pesan
+    demasiado, se quedan solo las primeras que quepan. */
+ var _bytes=0,_kept=[];
+ for(var _i=0;_i<allImgs.length;_i++){var _u=allImgs[_i].url||"";if(_u.indexOf("data:")===0){_bytes+=_u.length;if(_bytes>750000)break}_kept.push(allImgs[_i])}
+ if(_kept.length<allImgs.length){allImgs=_kept;toast("⚠️ Las fotos eran muy pesadas: se guardaron las primeras "+_kept.length)}
  if(allImgs.length){np.gallery=allImgs.concat(np.gallery.filter(function(g){return g.type==="video"}))}
  if(pUpVideo){np.gallery=np.gallery.filter(function(g){return g.type!=="video"});np.gallery.push({type:"video",url:pUpVideo,blob:true,emoji:np.emoji,bg:"#070B12",label:"Video"})}
  else{var vid=$("pVideo").value.trim();if(vid){np.gallery=np.gallery.filter(function(g){return g.type!=="video"});np.gallery.push({type:"video",url:vid,emoji:np.emoji,bg:"#070B12",label:"Video"})}}
@@ -5100,8 +5152,8 @@ if(full)ep.fullDesc=full;
 if(allImgs.length){ep.gallery=allImgs.concat((ep.gallery||[]).filter(function(g){return g.type==="video"}))}
 if(pUpVideo){ep.gallery=(ep.gallery||[]).filter(function(g){return g.type!=="video"});ep.gallery.push({type:"video",url:pUpVideo,blob:true,emoji:ep.emoji,bg:"#070B12",label:"Video"})}
 else{var vid2=$("pVideo").value.trim();if(vid2){ep.gallery=(ep.gallery||[]).filter(function(g){return g.type!=="video"});ep.gallery.push({type:"video",url:vid2,emoji:ep.emoji,bg:"#070B12",label:"Video"})}}
-cancelEditMode();e.target.reset();$("pStock").value=10;pUpPhotos=[];pUpVideo=null;renderPUpPreviews();var paBox2=$("pAiAdvice");if(paBox2)paBox2.style.display="none";renderProducts();if(typeof renderVendorTable==="function")renderVendorTable();saveProductToCloud(ep);toast("✅ Producto actualizado");return}
-products.unshift(np);saveProductToCloud(np);e.target.reset();$("pStock").value=10;pUpPhotos=[];pUpVideo=null;renderPUpPreviews();var paBox=$("pAiAdvice");if(paBox)paBox.style.display="none";renderProducts();toast("🚀 Producto publicado con su ficha completa: galería, descripción y opiniones")});
+cancelEditMode();e.target.reset();$("pStock").value=10;pUpPhotos=[];pUpVideo=null;renderPUpPreviews();var paBox2=$("pAiAdvice");if(paBox2)paBox2.style.display="none";renderProducts();if(typeof renderVendorTable==="function")renderVendorTable();saveProductToCloud(ep);try{saveProductsLocal()}catch(e){};toast("✅ Producto actualizado");return}
+products.unshift(np);saveProductToCloud(np);try{saveProductsLocal()}catch(e){};e.target.reset();$("pStock").value=10;pUpPhotos=[];pUpVideo=null;renderPUpPreviews();var paBox=$("pAiAdvice");if(paBox)paBox.style.display="none";renderProducts();toast("🚀 Producto publicado con su ficha completa: galería, descripción y opiniones")});
 /* ASESOR EN VIVO DEL FORMULARIO MANUAL: al escribir costo y precio, Smart calcula al momento */
 function updPAdvice(){
  var box=$("pAiAdvice");if(!box)return;
@@ -5655,7 +5707,7 @@ $("impPublish").onclick=function(){
  if(!drafts.length)return; var n=0;
  drafts.slice().forEach(function(d){
   var np={id:Date.now()+n,name:d.name,price:Math.max(1,d.price),cost:d.cost,old:d.market>d.price?d.market:0,cat:d.cat,stock:d.stock,emoji:CAT_EMOJI[d.cat]||"📦",bg:"#DDE4EE",rating:5,sold:0,desc:"Producto subido con la subida inteligente de Smart. Precio calculado con tu margen y comparado contra el mercado.",envio:false};
-  seedProductMedia(np);np.reviews=[];np.ratingCount=0;np.questions=[];products.unshift(np);saveProductToCloud(np);n++});
+  seedProductMedia(np);np.reviews=[];np.ratingCount=0;np.questions=[];products.unshift(np);saveProductToCloud(np);n++});try{saveProductsLocal()}catch(e){};
  drafts=[];renderDrafts();renderProducts();toast("🚀 "+n+" producto(s) publicados en el catálogo con su precio final");showPush("🤖 Subida inteligente lista","Smart publicó "+n+" producto(s) nuevos en tu catálogo, ya con precio de venta.");
 };
 
